@@ -61,29 +61,33 @@ keep my main model, authorization ceilings, and recording settings unchanged.
 ```
 
 1. **Confirm your limits.** Choose a recommendation policy, execution model/reasoning ceiling, and reviewer configuration. Submit **Confirm and continue**; saved choices are revalidated on later tasks.
-2. **Decide before dividing.** Clear, low-risk local work can stay with the main agent. Useful independent work gets only the necessary roles. Missing information triggers clarification—not more agents.
+2. **Choose how to work.** Alpha Squad defaults to Quality First. Each phase can run Solo, Solo + Verification, Directed, or Parallel. Squad can change course as evidence arrives without another mode prompt.
 3. **Execute within bounds.** Squad applies accepted assignments through the host, using focused context and bounded repair/upgrade attempts. Required review and execution approvals still apply.
 4. **Keep the evidence.** With recording authorized, save first scores as they arrive; link later test/reviewer feedback, actual model settings, and available usage without overwriting them. Review uncertain or problematic cases in the workbench.
 
 ```mermaid
 flowchart TD
     goal["/goal + your task"] --> limits["Confirm policy and model limits"]
-    limits --> assess["Local Laya: assess task and constraints"]
+    limits --> phase["Squad chooses a mode and the roles needed for this phase"]
+    phase --> assess["Local Laya assesses risk and recommends authorized models"]
     assess --> plan{"Structured plan"}
     plan -->|"direct"| direct["Main agent works; no optional child"]
     plan -->|"needs_context"| clarify["Clarify missing evidence"]
-    clarify --> assess
+    clarify --> phase
     plan -->|"delegate"| squad["Only necessary roles; authorized model / effort"]
     squad --> work["Focused context; bounded attempts; required review"]
     direct --> verify["Main agent verifies and delivers"]
     work --> verify
+    work -.->|"Scope or evidence changes"| phase
     work -.->|"Recording authorized"| feedback["First scores now; outcomes and usage as available"]
     direct -.->|"Recording authorized"| feedback
     feedback --> study["Human review → evaluate → explicitly activate cases"]
     study -.->|"Future advice"| assess
 ```
 
-**Loading Squad does not mean spawning a squad.** `direct` clears optional spawn parameters. Low complexity alone does not remove a required reviewer or other explicit obligations. These are advisory controls consumed by the host, not a hard interceptor for every native agent call.
+**Parallel investigation can still have a single writer.** Request explorer or researcher for investigation, tester for validation, reviewer for architecture or implementation review, and worker for implementation. Split writes only when interfaces, ownership and acceptance checks are independent. A change of mode or owner keeps the same work unit’s attempt budget.
+
+In structured mode, pass needed roles in `required_roles`. An empty list keeps work with the main agent even when `independent_work` is true. High risk still requires a reviewer. Missing evidence pauses dispatch. The host checks each assignment and retains execution control.
 
 Structured orchestration is opt-in and requires compatible installed tools and the companion Skill. The agent checks support and reports fallback rather than claiming the policy ran. To disable it, ask the agent to stop structured orchestration; recorded feedback is retained. For a local build, see [Development](#development).
 
@@ -163,7 +167,9 @@ Fish loads `~/.local/share/fish/vendor_completions.d` automatically when using i
 
 ### Upgrades
 
-Rerun the installer to update; local customizations are not silently overwritten. The companion Skill comes from the repository's pinned submodule. Default installation: `~/.local/share/oh-my-laya/`.
+Rerun the installer to update. The default location is `~/.local/share/oh-my-laya/`. Git and archive installs use the same pinned Squad revision. A clean, older submodule advances to the pin. Resolve local edits or divergent history before retrying.
+
+Managed Squad updates add new references, refresh unchanged files and preserve local edits, deletions and extra files. Review any reported conflicts. Codex installs missing role templates and updates only unmodified roles previously installed by Oh My Laya. Existing custom roles stay in place. Check that your reviewer accepts architecture proposals before relying on it for independent design review.
 
 Database upgrades create a private backup. Find new migration snapshots in **Settings → Backup & export**. Restoring recovers that snapshot, honors privacy deletions, and saves the replaced state; it does not merge newer records or downgrade the program. Stop the service and use a compatible backup before a binary rollback.
 

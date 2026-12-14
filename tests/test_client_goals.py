@@ -16,6 +16,8 @@ class ClientGoalTests(unittest.TestCase):
             alpha = root / "upstream" / "alpha-squad-coding-craft"
             alpha.mkdir(parents=True)
             (alpha / "SKILL.md").write_text("upstream skill")
+            (alpha / "assets/codex-agents").mkdir(parents=True)
+            (alpha / "assets/codex-agents/reviewer.toml").write_text("name = 'reviewer'")
             homes = {key: root / key for key in CLIENTS}
             stack.enter_context(patch.dict("os.environ", {
                 CLIENTS[key][0]: str(home) for key, home in homes.items()
@@ -26,12 +28,14 @@ class ClientGoalTests(unittest.TestCase):
                 installer.Client(key, key, key) for key in CLIENTS
             ]))
             stack.enter_context(patch.object(installer, "install_runtime", return_value=(root / "server", root / "model")))
-            stack.enter_context(patch.object(installer, "_local_alpha_squad_skill", return_value=alpha))
+            prepare = stack.enter_context(patch.object(installer, "_local_alpha_squad_skill", return_value=alpha))
             commands = stack.enter_context(patch.object(installer, "run"))
             capability_probe = stack.enter_context(patch("laya_tell_me.codex_plugin.subprocess.run"))
             installer.main(["--source-root", str(source), "--targets", "all", "--goal-workflow", "yes",
                             "--install-dir", str(root / "runtime")])
+            prepare.assert_called_once_with(source)
             for key, home in homes.items():
+                self.assertEqual((home / "agents/reviewer.toml").exists(), key == "codex")
                 self.assertTrue((home / CLIENTS[key][2]).is_file())
                 self.assertTrue((home / "skills" / "alpha-squad-coding-craft" / "SKILL.md").is_file())
                 advisor_root = root / ".agents" if key == "codex" else home
@@ -97,7 +101,7 @@ class ClientGoalTests(unittest.TestCase):
             ]))
             for name in ("register_codex", "register_claude", "register_dsh", "register_pi"):
                 stack.enter_context(patch.object(installer, name))
-            skills = stack.enter_context(patch.object(installer, "register_client_skills"))
+            skills = stack.enter_context(patch.object(installer, "register_client_skills", return_value=False))
             goal = stack.enter_context(patch.object(installer, "configure_goal"))
             prompt = stack.enter_context(patch.object(installer, "select_goal_workflow", side_effect=[True, False, True, False]))
             stack.enter_context(patch.object(installer, "install_runtime", return_value=(Path("/server"), Path("/models"))))

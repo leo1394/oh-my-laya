@@ -60,14 +60,21 @@ def build_plan(advice, context, state):
     elif not context["dependencies_known"]:
         mode = "needs_context"
         reasons.append("unknown_dependencies")
-    elif roles or context["independent_work"]:
+    elif roles:
         mode = "delegate"
-        if context["independent_work"] and not roles:
-            roles.append("worker")
-        reasons.append("explicit_role_obligations" if context["required_roles"] else "bounded_work")
+        for purpose, members in (("investigation", ("explorer", "researcher")),
+                                 ("verification", ("tester", "reviewer")),
+                                 ("implementation", ("worker",))):
+            if any(role in members for role in roles):
+                reasons.append(purpose)
+        if context["required_roles"]:
+            reasons.append("explicit_role_obligations")
     else:
         mode = "direct"
-        reasons.append("simple_local_task" if complexity == risk == "low" else "no_independent_work")
+        if context["independent_work"]:
+            reasons.append("no_roles_requested")
+        else:
+            reasons.append("simple_local_task" if complexity == risk == "low" else "no_independent_work")
     encoded = json.dumps(state, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     return {
         "contract": CONTRACT,

@@ -19,6 +19,7 @@ import zipfile
 from .models import MODELS
 from .codex_plugin import install_codex_plugin
 from .advisor import POLICIES, preferences
+from .routing import ROLES
 from .goal_workflow import client_home, install_goal_workflow, select_goal_workflow
 from .runtime_install import (
     install_binary,
@@ -188,13 +189,14 @@ ALPHA_SQUAD_REPOSITORY = "https://github.com/leo1394/skill-alpha-squad-coding-cr
 ALPHA_SQUAD_ARCHIVE = "https://codeload.github.com/leo1394/skill-alpha-squad-coding-craft/zip/HEAD"
 ALPHA_SQUAD_PATH = Path("skills") / "alpha-squad-coding-craft"
 # Keep the archive fallback in sync with the submodule gitlink.
-ALPHA_SQUAD_REVISION = "ced17e7ac030b82962f88003c9b711dc34ea1975"
+ALPHA_SQUAD_REVISION = "6885605cf2ef96e360988dd9ceb5ee5aa6172a8a"
+ALPHA_MARKER = ".oh-my-laya.manifest.json"
 MAX_ALPHA_ARCHIVE_BYTES = 20 * 1024 * 1024
 MAX_ALPHA_EXTRACTED_BYTES = 100 * 1024 * 1024
 MAX_ALPHA_FILES = 1000
 
 
-def _alpha_manifest(source: Path):
+def _alpha_manifest(source: Path, *, installed=False):
     skill = source / "SKILL.md"
     if not skill.is_file() or skill.is_symlink():
         raise RuntimeError(f"Downloaded alpha skill is missing a regular SKILL.md: {source}")
@@ -204,6 +206,12 @@ def _alpha_manifest(source: Path):
         relative = path.relative_to(source).as_posix()
         if path.is_symlink():
             raise RuntimeError(f"Downloaded alpha skill contains a symlink: {path}")
+        if relative == ALPHA_MARKER:
+            if installed:
+                continue
+            raise RuntimeError(f"Unexpected management marker in alpha source: {path}")
+        if "__pycache__" in path.relative_to(source).parts or path.name == ".DS_Store" or path.suffix == ".pyc":
+            continue
         if path.is_dir():
             directories.append(relative)
         elif path.is_file():
@@ -224,15 +232,20 @@ def _read_alpha_manifest(marker: Path):
     directories = manifest.get("directories")
     if not isinstance(files, dict) or not isinstance(directories, list):
         return None
-    if (not all(isinstance(path, str) and isinstance(digest, str)
+    if (not all(isinstance(path, str) and isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest)
                 for path, digest in files.items())
             or not all(isinstance(path, str) for path in directories)):
         return None
+    for relative in [*files, *directories]:
+        path = Path(relative)
+        if (not path.parts or path.is_absolute() or ".." in path.parts
+                or path.as_posix() != relative or path.parts[0] == ALPHA_MARKER):
+            return None
     return manifest
 
 
 def _alpha_skill_state(destination: Path):
-    marker = destination / ".oh-my-laya.manifest.json"
+    marker = destination / ALPHA_MARKER
     if destination.is_symlink() or marker.is_symlink():
         return "protected", "destination or manifest is a symlink"
     if not destination.exists():
@@ -242,51 +255,55 @@ def _alpha_skill_state(destination: Path):
     if not marker.is_file():
         return "protected", "unmanaged skill already exists"
     manifest = _read_alpha_manifest(marker)
-    if manifest is None:
+    if manifest is None or "SKILL.md" not in manifest["files"]:
         return "protected", "manifest is invalid or locally changed"
+    try:
+        actual = _alpha_manifest(destination, installed=True)
+    except RuntimeError as error:
+        return "protected", str(error)
+    return "managed", (manifest, actual)
 
-    expected_files = set(manifest["files"])
-    expected_directories = set(manifest["directories"])
-    actual_files = set()
-    actual_directories = set()
-    for path in destination.rglob("*"):
-        relative = path.relative_to(destination).as_posix()
-        if relative == marker.name:
-            continue
-        if path.is_symlink():
-            return "protected", f"local symlink exists: {path}"
-        if path.is_dir():
-            actual_directories.add(relative)
-        elif path.is_file():
-            actual_files.add(relative)
-        else:
-            return "protected", f"unsupported local path exists: {path}"
-    if actual_files != expected_files or actual_directories != expected_directories:
-        return "protected", "skill has local files or removals"
-    for relative, digest in manifest["files"].items():
+
+def _write_alpha_skill(source: Path, destination: Path, manifest, previous=None):
+    # Keep the upstream hashes as the baseline, including for edited/deleted files.
+    # Never adopt a local edit as the next upgrade's replaceable version.
+    baseline, actual = previous or ({"files": {}}, {"files": {}})
+    for relative, digest in actual["files"].items():
+        if relative not in manifest["files"] and digest == baseline["files"].get(relative):
+            (destination / relative).unlink()
+    for relative in sorted(baseline.get("directories", []), reverse=True):
         path = destination / relative
-        if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-            return "protected", f"skill has local changes: {path}"
-    return "managed", manifest
-
-
-def _write_alpha_skill(source: Path, destination: Path, manifest):
+        if relative not in manifest["directories"] and path.is_dir() and not any(path.iterdir()):
+            path.rmdir()
     for relative in manifest["directories"]:
         (destination / relative).mkdir(parents=True, exist_ok=True)
-    for relative in manifest["files"]:
-        (destination / relative).write_bytes((source / relative).read_bytes())
-    (destination / ".oh-my-laya.manifest.json").write_text(
+    for relative, digest in manifest["files"].items():
+        local = actual["files"].get(relative)
+        if local == digest:
+            continue
+        if local != baseline["files"].get(relative):
+            print(f"! preserve local alpha squad modification or deletion: {relative}")
+            continue
+        target = destination / relative
+        if target.is_dir():
+            raise RuntimeError(f"Local directory conflicts with alpha skill file: {relative}")
+        shutil.copy2(source / relative, target)
+        if hashlib.sha256(target.read_bytes()).hexdigest() != digest:
+            raise RuntimeError(f"Alpha squad source changed during install: {relative}")
+    (destination / ALPHA_MARKER).write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n"
     )
 
 
-def _safe_alpha_archive_extract(archive: Path, workspace: Path):
+def _safe_alpha_archive_extract(archive: Path, workspace: Path, *, revision=None):
     source = workspace / "source"
     source.mkdir(parents=True)
     files = 0
     extracted_bytes = 0
     found = False
     with zipfile.ZipFile(archive) as bundle:
+        if revision and bundle.comment and bundle.comment != revision.encode("ascii"):
+            raise RuntimeError("Alpha squad archive does not match the pinned revision")
         for info in bundle.infolist():
             path = Path(info.filename)
             if path.is_absolute() or ".." in path.parts:
@@ -356,9 +373,45 @@ def _download_alpha_squad_skill(workspace: Path, *, revision=None):
     except OSError as error:
         raise RuntimeError(f"Unable to download latest alpha squad skill: {error}") from error
     try:
-        return _safe_alpha_archive_extract(archive, workspace)
+        return _safe_alpha_archive_extract(archive, workspace, revision=revision)
     except zipfile.BadZipFile as error:
         raise RuntimeError("Downloaded alpha squad archive is invalid") from error
+
+
+def _sync_alpha_checkout(git, root, checkout):
+    # Never follow a moving branch or the user's configured SSH remote.
+    command = [git, "-c", "protocol.allow=never", "-c", "protocol.https.allow=always"]
+    entry = subprocess.check_output(
+        [*command, "ls-files", "--stage", "--", ALPHA_SQUAD_PATH.as_posix()],
+        cwd=root, text=True,
+    ).split()
+    if entry[:3] != ["160000", ALPHA_SQUAD_REVISION, "0"]:
+        raise RuntimeError("Squad gitlink and pinned archive revision disagree; check the source version")
+    if not (checkout / ".git").exists():
+        if checkout.exists() and (not checkout.is_dir() or any(checkout.iterdir())):
+            raise RuntimeError(f"Unmanaged alpha squad checkout; preserve it before installing: {checkout}")
+        subprocess.run(
+            [*command, "-c", f"submodule.{ALPHA_SQUAD_PATH.as_posix()}.url={ALPHA_SQUAD_REPOSITORY}",
+             "submodule", "update", "--init", "--checkout", "--", ALPHA_SQUAD_PATH.as_posix()],
+            cwd=root, check=True,
+        )
+    head = subprocess.check_output([*command, "rev-parse", "HEAD"], cwd=checkout, text=True).strip()
+    status = [*command, "status", "--porcelain", "--untracked-files=normal"]
+    if subprocess.check_output(status, cwd=checkout):
+        raise RuntimeError(f"Local alpha squad changes; preserving checkout: {checkout}")
+    if head == ALPHA_SQUAD_REVISION:
+        return
+    if subprocess.run([*command, "cat-file", "-e", ALPHA_SQUAD_REVISION + "^{commit}"],
+                      cwd=checkout, stderr=subprocess.DEVNULL).returncode:
+        subprocess.run([*command, "fetch", "--no-tags", "--no-recurse-submodules",
+                        ALPHA_SQUAD_REPOSITORY, ALPHA_SQUAD_REVISION], cwd=checkout, check=True)
+    if subprocess.run([*command, "merge-base", "--is-ancestor", head, ALPHA_SQUAD_REVISION],
+                      cwd=checkout).returncode:
+        raise RuntimeError(f"Refusing to downgrade or replace divergent alpha squad checkout: {checkout}")
+    subprocess.run([*command, "checkout", "--detach", "--no-overwrite-ignore", ALPHA_SQUAD_REVISION],
+                   cwd=checkout, check=True)
+    if subprocess.check_output(status, cwd=checkout):
+        raise RuntimeError(f"Local changes detected while updating alpha squad: {checkout}")
 
 
 def _local_alpha_squad_skill(source_root: Path):
@@ -366,26 +419,32 @@ def _local_alpha_squad_skill(source_root: Path):
     source = checkout / ALPHA_SQUAD_PATH
     if any(path.is_symlink() for path in (source_root / "skills", checkout, checkout / "skills", source)):
         raise RuntimeError("Alpha squad source path must not be symlinked")
+    git = shutil.which("git")
+    if (source_root / ".git").exists() and (checkout / ".git").exists() and not git:
+        raise RuntimeError("Git is required to verify the existing alpha squad checkout")
+    if git and (source_root / ".git").exists():
+        _sync_alpha_checkout(git, source_root, checkout)
+        if any(path.is_symlink() for path in (checkout, checkout / "skills", source)):
+            raise RuntimeError("Alpha squad source path must not be symlinked")
+        _alpha_manifest(source)
+        return source
+    archive_pin = checkout / ".oh-my-laya.revision"
+    if archive_pin.is_symlink():
+        raise RuntimeError(f"Symlinked alpha squad revision marker: {archive_pin}")
     if (source / "SKILL.md").is_file():
+        if archive_pin.exists() and archive_pin.read_text().strip() != ALPHA_SQUAD_REVISION:
+            raise RuntimeError(f"Stale alpha squad archive; preserve it and unpack a fresh source tree: {checkout}")
         _alpha_manifest(source)
         return source
     if checkout.exists() and (not checkout.is_dir() or any(checkout.iterdir())):
         raise RuntimeError(f"Incomplete alpha squad checkout; preserve and repair it before installing: {checkout}")
-    git = shutil.which("git")
-    if git and (source_root / ".git").exists():
-        subprocess.run(
-            [git, "-c", f"submodule.{ALPHA_SQUAD_PATH.as_posix()}.url={ALPHA_SQUAD_REPOSITORY}",
-             "submodule", "update", "--init", "--", ALPHA_SQUAD_PATH.as_posix()],
-            cwd=source_root, check=True,
-        )
-    else:
-        # GitHub source archives omit submodules. Populate the same local path
-        # using the pinned revision, never a moving HEAD.
-        with tempfile.TemporaryDirectory(prefix="oh-my-laya-alpha-") as temporary:
-            downloaded = _download_alpha_squad_skill(Path(temporary), revision=ALPHA_SQUAD_REVISION)
-            _alpha_manifest(downloaded)
-            source.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(downloaded, source)
+    # Source archives omit submodules. Download the same immutable revision.
+    with tempfile.TemporaryDirectory(prefix="oh-my-laya-alpha-") as temporary:
+        downloaded = _download_alpha_squad_skill(Path(temporary), revision=ALPHA_SQUAD_REVISION)
+        _alpha_manifest(downloaded)
+        source.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(downloaded, source)
+        archive_pin.write_text(ALPHA_SQUAD_REVISION + "\n")
     _alpha_manifest(source)
     return source
 
@@ -401,7 +460,11 @@ def _install_alpha_skill_atomically(
     staging = Path(tempfile.mkdtemp(prefix=".alpha-squad-staging-", dir=destination.parent))
     backup = None
     try:
-        _write_alpha_skill(source, staging, manifest)
+        if expected_state == "managed":
+            shutil.copytree(destination, staging, dirs_exist_ok=True, symlinks=True)
+            if _alpha_skill_state(staging) != (expected_state, expected_manifest):
+                raise RuntimeError(f"Alpha squad skill changed during download: {destination}")
+        _write_alpha_skill(source, staging, manifest, expected_manifest)
         current_state, current_manifest = _alpha_skill_state(destination)
         if (current_state != expected_state
                 or (expected_state == "managed"
@@ -428,12 +491,65 @@ def _install_alpha_skill_atomically(
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
     if backup is not None and backup.exists():
-        state, _ = _alpha_skill_state(backup)
-        if state == "managed":
+        if _alpha_skill_state(backup) == (expected_state, expected_manifest):
             try:
                 shutil.rmtree(backup)
             except OSError as error:
                 print(f"! keep alpha squad backup at {backup}: {error}")
+        else:
+            print(f"! concurrent edit detected; original alpha squad kept at {backup}")
+
+
+def _sync_codex_roles(source: Path, agents: Path):
+    # Track ownership separately from the bundled templates. An existing role
+    # does not become managed merely because it matches a shipped template.
+    templates = source / "assets" / "codex-agents"
+    if not templates.is_dir():
+        return
+    marker = agents / ".oh-my-laya.roles.json"
+    if agents.is_symlink() or marker.is_symlink() or (agents.exists() and not agents.is_dir()):
+        print(f"! preserve unsafe Codex role location: {agents}")
+        return
+    owned = {}
+    if marker.exists():
+        previous = _read_alpha_manifest(marker) if marker.is_file() else None
+        if previous is None:
+            print(f"! preserve Codex roles with invalid management marker: {marker}")
+            return
+        owned = previous["files"]
+    agents.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".laya-roles-", dir=agents) as temporary:
+        for role in ROLES:
+            name = role + ".toml"
+            template, target = templates / name, agents / name
+            if not template.is_file() or template.is_symlink():
+                continue
+            if target.is_symlink() or (target.exists() and not target.is_file()):
+                print(f"! preserve non-regular Codex role: {target}")
+                continue
+            data = template.read_bytes()
+            digest = hashlib.sha256(data).hexdigest()
+            staged = Path(temporary) / name
+            staged.write_bytes(data)
+            if name in owned:
+                if not target.exists() or hashlib.sha256(target.read_bytes()).hexdigest() != owned[name]:
+                    print(f"! preserve locally changed or removed Codex role: {target}")
+                    continue
+                if owned[name] == digest:
+                    continue
+                os.replace(staged, target)
+            else:
+                try:
+                    os.link(staged, target)
+                except FileExistsError:
+                    print(f"! preserve existing unmanaged Codex role: {target}")
+                    continue
+            owned[name] = digest
+            print(f"+ sync Codex role: {target}")
+        if owned:
+            staged = Path(temporary) / marker.name
+            staged.write_text(json.dumps({"directories": [], "files": owned}, indent=2, sort_keys=True) + "\n")
+            os.replace(staged, marker)
 
 
 def register_alpha_squad_skill(
@@ -442,6 +558,8 @@ def register_alpha_squad_skill(
     agents_skills_dir=None,
     *,
     source_root=None,
+    role_directory=None,
+    prepared_source=None,
 ):
     codex_home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser()
     codex_skills = (
@@ -472,12 +590,16 @@ def register_alpha_squad_skill(
     print(f"+ {action} alpha squad skill at {destination}")
     if dry_run:
         return True
-    source = _local_alpha_squad_skill(Path(source_root) if source_root else Path(__file__).resolve().parents[2])
+    source = prepared_source or _local_alpha_squad_skill(
+        Path(source_root) if source_root else Path(__file__).resolve().parents[2]
+    )
     print(f"+ use local alpha squad skill at {source}")
     manifest = _alpha_manifest(source)
     _install_alpha_skill_atomically(
         source, destination, manifest, state, detail
     )
+    if role_directory is not None:
+        _sync_codex_roles(source, role_directory)
     return True
 
 
@@ -504,13 +626,18 @@ def register_claude(executable: str, server: Path, model_dir: Path, dry_run: boo
     )
 
 
-def register_client_skills(source_root, dry_run, client):
+def register_client_skills(source_root, dry_run, client, *, prepared_source=None):
+    options = {"source_root": source_root}
+    if prepared_source is not None:
+        options["prepared_source"] = prepared_source
     if client == "codex":
         register_advisor_skill(source_root, dry_run)
-        return register_alpha_squad_skill(dry_run, source_root=source_root)
+        return register_alpha_squad_skill(
+            dry_run, role_directory=client_home(client) / "agents", **options,
+        )
     root = client_home(client) / "skills"
     register_advisor_skill(source_root, dry_run, root)
-    return register_alpha_squad_skill(dry_run, root, root, source_root=source_root)
+    return register_alpha_squad_skill(dry_run, root, root, **options)
 
 
 def configure_goal(client, dry_run):
@@ -719,12 +846,16 @@ def main(argv=None):
     if args.advice_policy and "codex" not in targets:
         raise ValueError("--advice-policy requires the codex target")
     goal_targets = set()
+    needs_squad = False
     for target in targets:
         if select_goal_workflow(args.goal_workflow, args.dry_run, client=target):
             goal_targets.add(target)
             configure_goal(target, True)
         # Validate ownership before downloading or changing client registrations.
-        register_client_skills(source_root, True, target)
+        if register_client_skills(source_root, True, target):
+            needs_squad = True
+    # Fail on a stale/dirty source before replacing the runtime or registering clients.
+    prepared_source = _local_alpha_squad_skill(source_root) if needs_squad and not args.dry_run else None
     server, model_dir = install_runtime(
         source_root, install_dir, args.model, args.dry_run,
         args.workbench_binary,
@@ -753,7 +884,7 @@ def main(argv=None):
                 model_dir,
                 args.dry_run,
             )
-        register_client_skills(source_root, args.dry_run, target)
+        register_client_skills(source_root, args.dry_run, target, prepared_source=prepared_source)
         if target in goal_targets:
             configure_goal(target, args.dry_run)
 

@@ -310,6 +310,17 @@ class OrchestrationTransportTests(unittest.TestCase):
                 self.assertEqual(risky["orchestration_plan"]["mode"], "delegate")
                 self.assertEqual(risky["orchestration_plan"]["required_roles"], ["reviewer"])
                 self.assertIn("high_risk_requires_review", risky["orchestration_plan"]["reason_codes"])
+                for index, roles in enumerate(([], ["explorer", "researcher"], ["tester"], ["worker"], [])):
+                    assessment = service.call(CURRENT_BINARY, {
+                        "state": "same work unit", "advisor": advisor(),
+                        "orchestration": orchestration(independent_work=True, required_roles=roles),
+                    }, f"mode-change-{index}")
+                    plan = assessment["orchestration_plan"]
+                    self.assertEqual(plan["mode"], "delegate" if roles else "direct")
+                    self.assertEqual(plan["required_roles"], roles)
+                    self.assertEqual(plan["stage_id"], "planning")
+                    self.assertFalse(plan["execution_authorized"])
+                    self.assertEqual(assessment["meta"]["recording_status"], "not_recorded")
                 self.assertEqual(service.rpc("status")["counts"]["decisions"], 0)
 
                 http = service.authenticated_http()

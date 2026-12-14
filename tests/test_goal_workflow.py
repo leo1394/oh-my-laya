@@ -144,17 +144,20 @@ class GoalWorkflowTests(unittest.TestCase):
                 patch.object(installer, "register_advisor_skill"), \
                 patch.object(installer, "register_codex"), \
                 patch.object(installer, "install_runtime", return_value=(Path("/bin/server"), Path("/models"))), \
-                patch.object(installer, "register_alpha_squad_skill", side_effect=[True, RuntimeError("offline")]), \
+                patch.object(installer, "register_alpha_squad_skill", return_value=True), \
+                patch.object(installer, "_local_alpha_squad_skill", side_effect=RuntimeError("offline")), \
                 patch.object(installer, "install_goal_workflow") as goal:
             with self.assertRaisesRegex(RuntimeError, "offline"):
                 installer.main(["--source-root", str(source), "--targets", "codex", "--goal-workflow", "yes"])
             goal.assert_called_once_with(dry_run=True)
+            installer.install_runtime.assert_not_called()
+            installer.register_codex.assert_not_called()
 
     def test_goal_option_supports_claude_without_codex(self):
         with patch.object(installer, "ensure_platform"), \
                 patch.object(installer, "detect_clients", return_value=[installer.Client("claude", "Claude", "claude")]), \
                 patch.object(installer, "register_claude"), \
-                patch.object(installer, "register_client_skills"), \
+                patch.object(installer, "register_client_skills", return_value=False), \
                 patch.object(installer, "install_goal_workflow") as goal, \
                 patch.object(installer, "install_runtime", return_value=(Path("/server"), Path("/model"))):
             installer.main(["--source-root", str(Path(__file__).resolve().parents[1]),

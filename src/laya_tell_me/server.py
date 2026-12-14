@@ -87,6 +87,10 @@ def laya_tell_me(
     Each host-verified model has id, reasoning_efforts (least to most), and an
     optional user-approved tier: fast, balanced, strong. No model is switched.
     For Alpha Squad, also pass role and verified current_reasoning_effort.
+    For opt-in orchestration, list the roles needed for this work unit in
+    required_roles. Independent work alone never requests a worker. Use
+    explorer/researcher for investigation, tester/reviewer for verification
+    and worker for implementation. A high-risk review remains required.
     Non-auto execution roles also require the confirmed session execution_choice
     pair; omit it for auto and reviewer routing.
     Returned delegation parameters are recommendations for the host's spawn

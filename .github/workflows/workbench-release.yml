@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   macos-arm64:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -30,6 +30,7 @@ jobs:
       - name: Verify release version
         run: |
           python tools/version.py
+          PYTHONPATH=src:tests python -m unittest test_squad_install.AlphaSquadInstallTests.test_archive_revision_matches_submodule_gitlink
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             python tools/version.py --tag "$GITHUB_REF_NAME"
           fi
@@ -43,7 +44,7 @@ jobs:
           npm --prefix web test
           cargo build --locked
           PYTHONPATH=src python -m unittest discover -s tests
-          python -m unittest discover -s skills/alpha-squad-coding-craft/tests
+          LAYA_FEEDBACK_SCHEMA="$PWD/contracts/feedback.schema.json" python -m unittest discover -s skills/alpha-squad-coding-craft/tests
           LAYA_TEST_BINARY="$PWD/dist/workbench/laya-macos-arm64" python tests/smoke_workbench.py
           LAYA_TEST_BINARY="$PWD/dist/workbench/laya-macos-arm64" python tests/smoke_activity.py
           LAYA_TEST_BINARY="$PWD/dist/workbench/laya-macos-arm64" python tests/smoke_usage_sync.py

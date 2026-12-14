@@ -32,8 +32,9 @@ class OrchestrationTests(unittest.TestCase):
 
     def test_only_needed_roles_and_high_risk_review(self):
         plan = build_plan(advice("medium"), context(independent_work=True), "task")
-        self.assertEqual(plan["required_roles"], ["worker"])
-        self.assertEqual(plan["mode"], "delegate")
+        self.assertEqual(plan["required_roles"], [])
+        self.assertEqual(plan["mode"], "direct")
+        self.assertIn("no_roles_requested", plan["reason_codes"])
         plan = build_plan(advice(risk="high"), context(required_roles=["tester"]), "task")
         self.assertEqual(plan["required_roles"], ["tester", "reviewer"])
         self.assertEqual(plan["mode"], "delegate")
@@ -47,6 +48,31 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(plan["mode"], "needs_context")
         self.assertEqual(plan["required_roles"], ["reviewer"])
         self.assertEqual(build_plan(advice(), context(dependencies_known=False), "task")["mode"], "needs_context")
+
+    def test_adaptive_role_changes_keep_stage_and_separate_investigation_from_writes(self):
+        from laya_tell_me import server
+        for roles, reasons in [
+            (["explorer", "researcher"], ["investigation"]),
+            (["reviewer", "tester"], ["verification"]),
+            (["worker"], ["implementation"]),
+            (["worker", "researcher"], ["investigation", "implementation"]),
+            ([], []),
+        ]:
+            for role in ("worker", "explorer", "researcher", "tester", "reviewer"):
+                with self.subTest(roles=roles, role=role), patch.object(server, "get_agent", return_value=Mock()), \
+                        patch.object(server, "preferences", return_value={}), \
+                        patch.object(server, "build_role_advice", return_value={
+                            **advice(), "delegation": {"spawn_parameters": {"agent_type": role}},
+                        }):
+                    response = server.run_prediction("task", advisor={"models": [], "role": role},
+                        orchestration=context(independent_work=True, required_roles=roles))
+                    plan = response["orchestration_plan"]
+                    self.assertEqual((plan["run_id"], plan["stage_id"]), ("run-1", "stage-1"))
+                    self.assertEqual(plan["required_roles"], roles)
+                    self.assertEqual(set(plan["reason_codes"]) & {"investigation", "verification", "implementation"}, set(reasons))
+                    self.assertEqual(response["advice"]["delegation"]["spawn_parameters"] is not None, role in roles)
+                    self.assertFalse(plan["execution_authorized"])
+                    self.assertFalse(plan["parent_model_switched"])
 
     def test_fingerprint_is_canonical_and_context_is_not_mutated(self):
         value = context()

@@ -1,4 +1,6 @@
+import hashlib
 import io
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -8,6 +10,8 @@ from unittest.mock import patch
 import zipfile
 
 from laya_tell_me.installer import (
+    _alpha_skill_state,
+    _sync_codex_roles,
     _download_alpha_squad_skill,
     _safe_alpha_archive_extract,
     _local_alpha_squad_skill,
@@ -66,7 +70,7 @@ class AlphaSquadInstallTests(unittest.TestCase):
             self.assertTrue(self.install(source, codex, agents))
             self.assertEqual((target / "SKILL.md").read_text(), "# Latest Alpha Squad\n")
 
-    def test_local_and_unmanaged_skills_are_protected_before_fetch(self):
+    def test_local_edits_survive_and_unmanaged_skills_are_protected_before_fetch(self):
         with TemporaryDirectory() as directory:
             source = self.make_fixture(directory)
             codex = Path(directory) / "codex-skills"
@@ -74,9 +78,7 @@ class AlphaSquadInstallTests(unittest.TestCase):
             target = codex / "alpha-squad-coding-craft"
             self.install(source, codex, agents)
             (target / "SKILL.md").write_text("local edit")
-            with patch("laya_tell_me.installer._download_alpha_squad_skill") as fetch:
-                self.assertFalse(register_alpha_squad_skill(False, codex, agents))
-            fetch.assert_not_called()
+            self.assertTrue(self.install(source, codex, agents))
             self.assertEqual((target / "SKILL.md").read_text(), "local edit")
 
             shutil.rmtree(target)
@@ -95,6 +97,84 @@ class AlphaSquadInstallTests(unittest.TestCase):
                 self.assertFalse(register_alpha_squad_skill(False, codex, agents))
             fetch.assert_not_called()
             self.assertTrue(target.is_symlink())
+
+    def test_three_way_update_keeps_user_changes_and_tracks_only_upstream(self):
+        with TemporaryDirectory() as directory:
+            source = self.make_fixture(directory)
+            codex, agents = Path(directory) / "codex", Path(directory) / "agents"
+            target = codex / "alpha-squad-coding-craft"
+            (source / "obsolete").write_text("old")
+            self.install(source, codex, agents)
+            (target / "SKILL.md").write_text("custom")
+            (target / "notes").write_text("local only")
+            (target / "agents/openai.yaml").unlink()
+            (target / ".DS_Store").write_text("finder")
+            (source / "obsolete").unlink()
+            (source / "__pycache__").mkdir()
+            (source / "__pycache__/ignore.pyc").write_bytes(b"cache")
+            (source / "references").mkdir()
+            (source / "references/architecture-design.md").write_text("design")
+            for version in ("v2", "v3"):
+                (source / "SKILL.md").write_text(version)
+                (source / "assets/codex-agents/worker.toml").write_text(version)
+                self.assertTrue(self.install(source, codex, agents))
+                self.assertEqual((target / "SKILL.md").read_text(), "custom")
+                self.assertEqual((target / "notes").read_text(), "local only")
+                self.assertFalse((target / "agents/openai.yaml").exists())
+                self.assertFalse((target / "obsolete").exists())
+                self.assertFalse((target / "__pycache__").exists())
+                self.assertEqual((target / "references/architecture-design.md").read_text(), "design")
+                self.assertEqual((target / "assets/codex-agents/worker.toml").read_text(), version)
+                manifest = json.loads((target / ".oh-my-laya.manifest.json").read_text())
+                self.assertEqual(manifest["files"]["SKILL.md"], hashlib.sha256(version.encode()).hexdigest())
+                self.assertNotIn("notes", manifest["files"])
+                self.assertNotIn(".DS_Store", manifest["files"])
+
+    def test_managed_tree_rejects_unsafe_paths_and_rolls_back_conflicts(self):
+        with TemporaryDirectory() as directory:
+            source = self.make_fixture(directory)
+            codex, agents = Path(directory) / "codex", Path(directory) / "agents"
+            target = codex / "alpha-squad-coding-craft"
+            self.install(source, codex, agents)
+            marker = target / ".oh-my-laya.manifest.json"
+            original = marker.read_text()
+            invalid = json.loads(original)
+            invalid["directories"].append("../escape")
+            marker.write_text(json.dumps(invalid))
+            self.assertEqual(_alpha_skill_state(target)[0], "protected")
+            marker.write_text(original)
+            (target / "link").symlink_to(source)
+            self.assertFalse(self.install(source, codex, agents))
+            (target / "link").unlink()
+            (target / "references").write_text("user file")
+            (source / "references").mkdir()
+            with self.assertRaises(FileExistsError):
+                self.install(source, codex, agents)
+            self.assertEqual((target / "references").read_text(), "user file")
+            self.assertEqual(marker.read_text(), original)
+
+    def test_roles_only_update_owned_unmodified_files(self):
+        with TemporaryDirectory() as directory:
+            source = self.make_fixture(directory)
+            templates = source / "assets/codex-agents"
+            agents = Path(directory) / "agents"
+            agents.mkdir()
+            for name in ("reviewer", "tester", "researcher", "explorer"):
+                (templates / f"{name}.toml").write_text("v1")
+            (agents / "reviewer.toml").write_text("custom")
+            (agents / "explorer.toml").symlink_to(agents / "reviewer.toml")
+            _sync_codex_roles(source, agents)
+            (agents / "tester.toml").write_text("local")
+            (agents / "researcher.toml").unlink()
+            for template in templates.glob("*.toml"):
+                template.write_text("v2")
+            for _ in range(2):
+                _sync_codex_roles(source, agents)
+                self.assertEqual((agents / "worker.toml").read_text(), "v2")
+                self.assertEqual((agents / "reviewer.toml").read_text(), "custom")
+                self.assertEqual((agents / "tester.toml").read_text(), "local")
+                self.assertTrue((agents / "explorer.toml").is_symlink())
+                self.assertFalse((agents / "researcher.toml").exists())
 
     def test_existing_managed_agents_location_is_updated(self):
         with TemporaryDirectory() as directory:
@@ -244,14 +324,52 @@ class AlphaSquadInstallTests(unittest.TestCase):
             def initialize(command, **kwargs):
                 self.assertEqual(kwargs["cwd"], root)
                 self.assertIn("submodule.skills/alpha-squad-coding-craft.url=https://github.com/leo1394/skill-alpha-squad-coding-craft.git", command)
-                self.assertEqual(command[-5:], ["submodule", "update", "--init", "--", ALPHA_SQUAD_PATH.as_posix()])
+                self.assertIn("protocol.allow=never", command)
+                self.assertIn("protocol.https.allow=always", command)
+                self.assertEqual(command[-6:], ["submodule", "update", "--init", "--checkout", "--", ALPHA_SQUAD_PATH.as_posix()])
                 source.mkdir(parents=True)
                 (source / "SKILL.md").write_text("initialized")
             with patch("laya_tell_me.installer.shutil.which", return_value="git"), \
+                    patch("laya_tell_me.installer.subprocess.check_output", side_effect=[
+                        f"160000 {ALPHA_SQUAD_REVISION} 0\t{ALPHA_SQUAD_PATH}", ALPHA_SQUAD_REVISION, b"",
+                    ]), \
                     patch("laya_tell_me.installer.subprocess.run", side_effect=initialize), \
                     patch("laya_tell_me.installer.request.urlopen") as download:
                 self.assertEqual(_local_alpha_squad_skill(root), source)
             download.assert_not_called()
+
+    def test_checkout_fast_forward_only_and_dirty_protection(self):
+        checkout = Path(__file__).resolve().parents[1] / ALPHA_SQUAD_PATH
+        if not shutil.which("git") or not (checkout / ".git").exists():
+            self.skipTest("requires initialized git submodule")
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            local = root / ALPHA_SQUAD_PATH
+            def git(*args, cwd=root):
+                return subprocess.check_output(["git", *args], cwd=cwd, text=True, stderr=subprocess.PIPE).strip()
+            git("init", "-q")
+            git("clone", "--local", "--no-hardlinks", "--no-checkout", str(checkout), str(local))
+            if git("rev-parse", "--is-shallow-repository", cwd=local) == "true":
+                self.skipTest("fast-forward fixture requires history")
+            older = git("rev-parse", ALPHA_SQUAD_REVISION + "^", cwd=local)
+            git("checkout", "--detach", older, cwd=local)
+            git("update-index", "--add", "--cacheinfo", f"160000,{ALPHA_SQUAD_REVISION},{ALPHA_SQUAD_PATH}")
+            extra = local / "my-local-file"
+            extra.write_text("keep")
+            with self.assertRaisesRegex(RuntimeError, "Local alpha squad changes"):
+                _local_alpha_squad_skill(root)
+            self.assertEqual(git("rev-parse", "HEAD", cwd=local), older)
+            extra.unlink()
+            source = _local_alpha_squad_skill(root)
+            self.assertEqual(git("rev-parse", "HEAD", cwd=local), ALPHA_SQUAD_REVISION)
+            self.assertTrue((source / "references/delegation-strategy.md").is_file())
+            git("update-index", "--cacheinfo", f"160000,{older},{ALPHA_SQUAD_PATH}")
+            with self.assertRaisesRegex(RuntimeError, "disagree"):
+                _local_alpha_squad_skill(root)
+            with patch("laya_tell_me.installer.ALPHA_SQUAD_REVISION", older):
+                with self.assertRaisesRegex(RuntimeError, "downgrade"):
+                    _local_alpha_squad_skill(root)
+            self.assertEqual(git("rev-parse", "HEAD", cwd=local), ALPHA_SQUAD_REVISION)
 
     def test_archive_source_populates_local_path_at_pinned_revision(self):
         with TemporaryDirectory() as directory:
@@ -265,6 +383,13 @@ class AlphaSquadInstallTests(unittest.TestCase):
             self.assertEqual(source, root / ALPHA_SQUAD_PATH / ALPHA_SQUAD_PATH)
             self.assertEqual((source / "SKILL.md").read_text(), "pinned")
             self.assertTrue(download.call_args.args[0].endswith("/" + ALPHA_SQUAD_REVISION))
+            with patch("laya_tell_me.installer.ALPHA_SQUAD_REVISION", "0" * 40):
+                with self.assertRaisesRegex(RuntimeError, "Stale alpha squad archive"):
+                    _local_alpha_squad_skill(root)
+            with zipfile.ZipFile(archive, "a") as bundle:
+                bundle.comment = b"0" * 40
+            with self.assertRaisesRegex(RuntimeError, "pinned revision"):
+                _safe_alpha_archive_extract(archive, root / "mismatch", revision=ALPHA_SQUAD_REVISION)
 
     def test_incomplete_or_symlinked_local_checkout_is_not_overwritten(self):
         with TemporaryDirectory() as directory:
@@ -289,6 +414,27 @@ class AlphaSquadInstallTests(unittest.TestCase):
             ["git", "ls-files", "--stage", ALPHA_SQUAD_PATH.as_posix()], cwd=root, text=True,
         ).split()
         self.assertEqual(entry[:2], ["160000", ALPHA_SQUAD_REVISION])
+
+    def test_real_pinned_skill_installs_references_and_templates_in_isolation(self):
+        root = Path(__file__).resolve().parents[1]
+        source = root / ALPHA_SQUAD_PATH / ALPHA_SQUAD_PATH
+        if not (source / "SKILL.md").exists():
+            self.skipTest("requires initialized submodule")
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            with patch("laya_tell_me.installer._local_alpha_squad_skill", return_value=source):
+                self.assertTrue(register_alpha_squad_skill(
+                    False, home / "skills", home / "other", source_root=root, role_directory=home / "agents",
+                ))
+            target = home / ALPHA_SQUAD_PATH
+            baseline, actual = _alpha_skill_state(target)[1]
+            self.assertEqual(baseline, actual)
+            for name in ("architecture-design", "delegation-strategy", "execution-budget",
+                         "mvp-design", "single-repo-control-loop", "laya-routing", "laya-feedback"):
+                self.assertIn(f"references/{name}.md", baseline["files"])
+            for role in ("explorer", "researcher", "reviewer", "tester", "worker"):
+                self.assertEqual((home / "agents" / f"{role}.toml").read_bytes(),
+                                 (source / "assets/codex-agents" / f"{role}.toml").read_bytes())
 
 
 if __name__ == "__main__":
