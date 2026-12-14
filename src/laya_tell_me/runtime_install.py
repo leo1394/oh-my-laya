@@ -14,6 +14,10 @@ WORKBENCH_VERSION = "2.1.0"
 # Release artifact bytes are verified before publication and pinned here.
 # Never replace an existing asset; publish a new tag when its bytes change.
 TRUSTED_RELEASES = {
+    "2.1.0": {
+        "url": "https://github.com/leo1394/oh-my-laya/releases/download/v2.1.0/laya-macos-arm64",
+        "sha256": "d098c7768ba8927c5102370eddf5870f94598027d0f371f54e7757d5e7b57a9d",
+    },
     "2.0.4": {
         "url": "https://github.com/leo1394/oh-my-laya/releases/download/v2.0.4/laya-macos-arm64",
         "sha256": "2dc0fba2c1a722509492e4eabf4b462949d24d448597d69b5266605c615e1f16",
